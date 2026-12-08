@@ -2,7 +2,7 @@
   {
     "modid": "inputrecorder",
     "name": "Input Recorder",
-    "description": "Grava e reproduz teclado completo, atalhos de outros mods, camera, movimentos e cliques. Atalhos configuraveis em Opcoes > Controles > Input Recorder. /rec",
+    "description": "Grava e reproduz teclado completo, atalhos de outros mods, camera, movimentos e cliques, inclusive dentro de baus e inventarios. Atalhos configuraveis em Opcoes > Controles > Input Recorder. /rec",
     "version": "${version}",
     "mcversion": "1.8.9",
     "authorList": ["Xitado"],

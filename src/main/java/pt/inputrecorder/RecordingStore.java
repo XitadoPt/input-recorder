@@ -32,6 +32,19 @@ public final class RecordingStore {
 
     public boolean exists(String name) { return Files.exists(file(name)); }
 
+    /** When the file was last written and how big it is, without reading it. */
+    public static final class Info {
+        public final long modified, bytes;
+        Info(long modified, long bytes) { this.modified = modified; this.bytes = bytes; }
+    }
+
+    public Info info(String name) throws IOException {
+        Path path = file(name);
+        return new Info(Files.getLastModifiedTime(path).toMillis(), Files.size(path));
+    }
+
+    public void delete(String name) throws IOException { Files.delete(file(name)); }
+
     public void save(Recording recording) throws IOException {
         recording.validate(actions);
         Files.createDirectories(directory);

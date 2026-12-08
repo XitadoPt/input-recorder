@@ -101,16 +101,46 @@ final class KeyboardReplay {
             for (int key : frame.keysHeld) if (!reserved.test(key)) held[key] = true;
             List<Recording.KeyEvent> replay = new ArrayList<Recording.KeyEvent>();
             for (Recording.KeyEvent event : frame.keyEvents) {
-                if (!reserved.test(event.bindingCode())) replay.add(event);
+                int code = event.bindingCode();
+                // Esc is only recorded inside containers, where it closes the screen instead of stopping.
+                boolean closesContainer = frame.container != null && code == Keyboard.KEY_ESCAPE;
+                if (!reserved.test(code) || closesContainer) replay.add(event);
             }
             replaceEvents(replay);
             overlay(buffer(heldField));
-            for (int key = 1; key < held.length; key++) {
-                if (!reserved.test(key)) {
-                    net.minecraft.client.settings.KeyBinding.setKeyBindState(key, held[key]);
-                }
+            // Format 3 stores the active key bindings, so a key held in a container (Shift) does not
+            // turn into an action (sneak) after the screen closes, matching what the game did.
+            boolean[] bound = held;
+            if (frame.bindingsHeld != null) {
+                bound = new boolean[Recording.KEY_COUNT];
+                for (int key : frame.bindingsHeld) bound[key] = true;
             }
+            setBindings(bound);
         }
+    }
+
+    /** Lets go of every replayed key while playback waits for a screen. */
+    void release() {
+        synchronized (lock) {
+            replaceEvents(releases());
+            Arrays.fill(held, false);
+            overlay(buffer(heldField));
+            setBindings(held);
+        }
+    }
+
+    private void setBindings(boolean[] bound) {
+        for (int key = 1; key < bound.length; key++) {
+            if (!reserved.test(key)) net.minecraft.client.settings.KeyBinding.setKeyBindState(key, bound[key]);
+        }
+    }
+
+    private List<Recording.KeyEvent> releases() {
+        List<Recording.KeyEvent> releases = new ArrayList<Recording.KeyEvent>();
+        for (int key = 1; key < held.length; key++) {
+            if (held[key]) releases.add(new Recording.KeyEvent(key, 0, false, false));
+        }
+        return releases;
     }
 
     boolean hasControlPress(IntPredicate control) {
@@ -125,12 +155,8 @@ final class KeyboardReplay {
     void stop() {
         if (replacement == null) return;
         synchronized (lock) {
-            List<Recording.KeyEvent> releases = new ArrayList<Recording.KeyEvent>();
-            for (int key = 1; key < held.length; key++) {
-                if (held[key]) releases.add(new Recording.KeyEvent(key, 0, false, false));
-            }
             try {
-                replaceEvents(releases);
+                replaceEvents(releases());
                 Arrays.fill(held, false);
                 overlay(buffer(heldField));
             } finally {

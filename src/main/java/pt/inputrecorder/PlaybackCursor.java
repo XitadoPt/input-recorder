@@ -23,6 +23,11 @@ final class PlaybackCursor {
         if (index == frameCount) completedCycles++;
     }
 
+    void seek(int frame) {
+        if (frame < 0 || frame >= frameCount) throw new IllegalArgumentException("Frame outside the recording.");
+        index = frame;
+    }
+
     int frameIndex() { return index; }
 
     int previewIndex(boolean looping) {

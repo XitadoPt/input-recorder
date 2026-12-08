@@ -10,11 +10,15 @@ import java.util.List;
 import java.util.Locale;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiScreen;
+import net.minecraft.client.gui.ScaledResolution;
+import net.minecraft.client.gui.inventory.GuiContainer;
+import net.minecraft.client.renderer.GlStateManager;
 import net.minecraft.client.settings.GameSettings;
 import net.minecraft.client.settings.KeyBinding;
 import net.minecraft.util.ChatComponentText;
 import net.minecraft.util.MathHelper;
 import net.minecraft.util.MouseHelper;
+import net.minecraftforge.client.event.GuiScreenEvent;
 import net.minecraftforge.client.event.MouseEvent;
 import net.minecraftforge.client.event.RenderGameOverlayEvent;
 import net.minecraftforge.fml.client.registry.ClientRegistry;
@@ -27,6 +31,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.lwjgl.input.Keyboard;
 import org.lwjgl.opengl.Display;
+import org.lwjgl.opengl.GL11;
 
 public final class RecorderController {
     static final String[] ACTIONS = {"forward", "back", "left", "right", "jump", "sneak",
@@ -48,12 +53,23 @@ public final class RecorderController {
     private final Field pressTime = ReflectionHelper.findField(KeyBinding.class, "pressTime", "field_151474_i");
     private final RecordingStore store;
     private final KeyboardReplay keyboard = new KeyboardReplay();
+    private final MouseReplay mouse = new MouseReplay();
+    private final ContainerInput containers = new ContainerInput(mouse);
     private KeyboardReplay.Snapshot capturedKeyboard;
+    private int[] capturedBindings;
+    private Recording.ContainerState capturedContainer;
     private final int[] pendingPresses = new int[ACTIONS.length];
     private Mode mode = Mode.IDLE;
     private Recording latest, recording;
     private Recording.Frame captured, playingFrame;
     private Object sessionWorld, sessionPlayer;
+    // Recording: the container open when the tick started and the one of the last saved frame.
+    private GuiContainer capturedGui, lastFrameGui;
+    private int lastMouseButtons;
+    // Playback: the container the last frame was played in; waiting while the recorded one opens.
+    private GuiContainer playedGui;
+    private boolean mouseReplay, waiting;
+    private int waitedTicks;
     private PlaybackCursor playback;
     private boolean loopEnabled;
     private MouseHelper previousMouse, playbackMouse;
@@ -61,6 +77,7 @@ public final class RecorderController {
     private boolean previousPauseOnLostFocus;
     private int previousView;
     private Runnable pending;
+    private ClickGuiRenderer hud;
 
     public RecorderController() {
         ClientRegistry.registerKeyBinding(recordKey);
@@ -70,6 +87,11 @@ public final class RecorderController {
         ClientRegistry.registerKeyBinding(menuKey);
         Path directory = mc.mcDataDir.toPath().resolve("config/inputrecorder/recordings");
         store = new RecordingStore(directory, ACTIONS);
+        loadMostRecent();
+    }
+
+    private void loadMostRecent() {
+        latest = null;
         try {
             for (String name : store.list()) {
                 try { latest = store.load(name); break; }
@@ -79,7 +101,7 @@ public final class RecorderController {
     }
 
     public void message(String text) {
-        if (mc.thePlayer != null) mc.thePlayer.addChatMessage(new ChatComponentText("\u00a7b[Recorder]\u00a7r " + text));
+        if (mc.thePlayer != null) mc.thePlayer.addChatMessage(new ChatComponentText("§b[Recorder]§r " + text));
         else logger.info(text);
     }
 
@@ -114,6 +136,14 @@ public final class RecorderController {
 
     Recording getLoadedRecording() { return latest; }
     Recording inspect(String name) throws IOException { return store.load(name); }
+    RecordingStore.Info fileInfo(String name) throws IOException { return store.info(name); }
+
+    /** Deletes the file; if it was the one on the play key, the most recent remaining recording takes its place. */
+    void delete(String name) throws IOException {
+        if (mode != Mode.IDLE && recording != null && name.equals(recording.name)) stop("Interrompido.");
+        store.delete(name);
+        if (latest != null && name.equals(latest.name)) loadMostRecent();
+    }
 
     void validateNewName(String name) throws IOException {
         if (name != null && store.exists(name)) throw new IOException("Esse nome ja existe. Escolha outro.");
@@ -129,13 +159,21 @@ public final class RecorderController {
     public List<String> list() throws IOException { return store.list(); }
     public void load(String name) throws IOException { latest = store.load(name); message("Carregada: " + name); }
 
+    private boolean inWorld() {
+        return mc.theWorld != null && mc.thePlayer != null && !mc.thePlayer.isDead && !mc.isGamePaused();
+    }
+
     private boolean worldReady() {
-        return mc.theWorld != null && mc.thePlayer != null && !mc.thePlayer.isDead
-                && mc.currentScreen == null && !mc.isGamePaused();
+        return inWorld() && mc.currentScreen == null;
     }
 
     private boolean ready() {
         return worldReady() && mc.inGameHasFocus && Display.isActive();
+    }
+
+    /** Chests, dispensers, furnaces, the inventory and other slot screens; null for any other screen. */
+    private GuiContainer openContainer() {
+        return mc.currentScreen instanceof GuiContainer ? (GuiContainer) mc.currentScreen : null;
     }
 
     private void allowBackgroundSession() {
@@ -144,7 +182,8 @@ public final class RecorderController {
     }
 
     private boolean sessionValid() {
-        return worldReady() && sessionWorld == mc.theWorld && sessionPlayer == mc.thePlayer
+        return inWorld() && (mc.currentScreen == null || openContainer() != null)
+                && sessionWorld == mc.theWorld && sessionPlayer == mc.thePlayer
                 && recording.dimension == mc.thePlayer.dimension;
     }
 
@@ -162,9 +201,11 @@ public final class RecorderController {
         try {
             if (store.exists(name)) { message("Esse nome ja existe. Escolha outro."); return; }
         } catch (IllegalArgumentException exception) { message(exception.getMessage()); return; }
-        try { keyboard.capture(this::isRecorderKey); }
-        catch (IllegalStateException exception) {
-            logger.error("Cannot capture full keyboard", exception);
+        try {
+            keyboard.capture(this::isRecorderKey);
+            lastMouseButtons = mouse.capture().buttons;
+        } catch (IllegalStateException exception) {
+            logger.error("Cannot capture keyboard and mouse", exception);
             message(exception.getMessage());
             return;
         }
@@ -177,6 +218,7 @@ public final class RecorderController {
         recording.startZ = mc.thePlayer.posZ;
         sessionWorld = mc.theWorld;
         sessionPlayer = mc.thePlayer;
+        lastFrameGui = null;
         allowBackgroundSession();
         mode = Mode.RECORDING;
         message("Gravando " + name + ". " + recordKeyName() + " ou " + stopKeyName() + " para salvar e parar.");
@@ -195,20 +237,26 @@ public final class RecorderController {
         if (latest.dimension != mc.thePlayer.dimension) {
             message("Entre na mesma dimensao da gravacao para reproduzir."); return;
         }
-        if (latest.hasKeyboard()) {
-            try { keyboard.start(this::isRecorderKey); }
-            catch (IllegalStateException exception) {
-                logger.error("Cannot replay full keyboard", exception);
-                message(exception.getMessage());
-                return;
-            }
-            KeyBinding.unPressAllKeys();
+        boolean containerInput = latest.hasContainers();
+        try {
+            if (containerInput) mouse.start();
+            if (latest.hasKeyboard()) keyboard.start(this::isRecorderKey);
+        } catch (IllegalStateException exception) {
+            mouse.stop();
+            logger.error("Cannot replay keyboard and mouse", exception);
+            message(exception.getMessage());
+            return;
         }
+        if (latest.hasKeyboard()) KeyBinding.unPressAllKeys();
         recording = latest;
         sessionWorld = mc.theWorld;
         sessionPlayer = mc.thePlayer;
         playback = new PlaybackCursor(recording.frames.size());
         playingFrame = null;
+        playedGui = null;
+        mouseReplay = containerInput;
+        waiting = false;
+        waitedTicks = 0;
         previousMouse = mc.mouseHelper;
         playbackMouse = new PlaybackMouseHelper(previousMouse);
         mc.mouseHelper = playbackMouse;
@@ -235,6 +283,8 @@ public final class RecorderController {
         if (previousMode == Mode.PLAYING) {
             try { keyboard.stop(); }
             catch (IllegalStateException exception) { logger.error("Cannot restore keyboard", exception); }
+            try { mouse.stop(); }
+            catch (IllegalStateException exception) { logger.error("Cannot restore mouse", exception); }
             if (recording.hasKeyboard()) KeyBinding.unPressAllKeys();
             releaseBindings();
             if (mc.mouseHelper == playbackMouse) mc.mouseHelper = previousMouse;
@@ -257,6 +307,11 @@ public final class RecorderController {
         playback = null;
         playingFrame = captured = null;
         capturedKeyboard = null;
+        capturedBindings = null;
+        capturedContainer = null;
+        capturedGui = lastFrameGui = playedGui = null;
+        mouseReplay = waiting = false;
+        waitedTicks = 0;
         sessionWorld = sessionPlayer = null;
     }
 
@@ -266,17 +321,14 @@ public final class RecorderController {
             Arrays.fill(pendingPresses, 0);
             captured = null;
             capturedKeyboard = null;
+            capturedBindings = null;
+            capturedContainer = null;
+            capturedGui = null;
             if (mode != Mode.IDLE && !sessionValid()) { stop("Parado: menu ou mundo mudou."); return; }
             if (mode != Mode.IDLE) mc.gameSettings.pauseOnLostFocus = false;
 
-            if (mode == Mode.RECORDING) {
-                try { capturedKeyboard = keyboard.capture(this::isRecorderKey); }
-                catch (IllegalStateException exception) {
-                    logger.error("Keyboard capture failed", exception);
-                    stop("Falha ao gravar o teclado: " + exception.getMessage());
-                }
-            }
-            
+            if (mode == Mode.RECORDING) captureTick();
+
             if (mode == Mode.PLAYING) {
                 if (recording.hasKeyboard() && keyboard.hasControlPress(
                         key -> key == Keyboard.KEY_ESCAPE || key == stopKey.getKeyCode())) {
@@ -284,14 +336,28 @@ public final class RecorderController {
                     return;
                 }
                 if (!playback.prepare(loopEnabled)) { stop("Reproducao concluida."); return; }
+                GuiContainer gui = openContainer();
+                MenuSync.Step step = MenuSync.decide(recording.frames, playback.frameIndex(),
+                        gui == null ? null : ContainerInput.screenName(gui), gui == playedGui, waitedTicks);
+                if (step.stop != null) { stop("Parado: " + step.stop); return; }
+                waiting = step.wait;
+                if (waiting) {
+                    waitedTicks++;
+                    holdInputs();
+                    return;
+                }
+                waitedTicks = 0;
+                if (step.index != playback.frameIndex()) playback.seek(step.index);
+                playedGui = gui;
                 playingFrame = recording.frames.get(playback.frameIndex());
-                if (recording.hasKeyboard()) {
-                    try { keyboard.play(playingFrame); }
-                    catch (IllegalStateException exception) {
-                        logger.error("Keyboard playback failed", exception);
-                        stop("Falha ao reproduzir o teclado: " + exception.getMessage());
-                        return;
-                    }
+                try {
+                    if (recording.hasKeyboard()) keyboard.play(playingFrame);
+                    if (mouseReplay && playingFrame.container != null) containers.play(gui, playingFrame.container);
+                    else if (mouseReplay) mouse.idle();
+                } catch (IllegalStateException exception) {
+                    logger.error("Input playback failed", exception);
+                    stop("Falha ao reproduzir o teclado ou o mouse: " + exception.getMessage());
+                    return;
                 }
                 applyPlaybackInputs();
                 if (!recording.hasKeyboard() || bindings[10].getKeyCode() < 0) {
@@ -305,6 +371,45 @@ public final class RecorderController {
         }
     }
 
+    /** Reads this tick's keyboard and, inside a container, mouse input before the game consumes it. */
+    private void captureTick() {
+        GuiContainer gui = openContainer();
+        // Inside a container Esc closes the screen, so it is part of the recording.
+        final boolean inContainer = gui != null;
+        try {
+            capturedKeyboard = keyboard.capture(key -> isRecorderKey(key)
+                    && !(inContainer && key == Keyboard.KEY_ESCAPE));
+            capturedBindings = activeBindings();
+            MouseReplay.Snapshot pointer = mouse.capture();
+            if (gui != null) capturedContainer = containers.capture(gui, pointer, lastMouseButtons, gui != lastFrameGui);
+            capturedGui = gui;
+            lastMouseButtons = pointer.buttons;
+        } catch (IllegalStateException exception) {
+            logger.error("Input capture failed", exception);
+            stop("Falha ao gravar o teclado ou o mouse: " + exception.getMessage());
+        }
+    }
+
+    /** Keys whose binding is active, sorted; inside containers the game keeps them all released. */
+    private int[] activeBindings() {
+        boolean[] active = new boolean[Recording.KEY_COUNT];
+        for (KeyBinding binding : mc.gameSettings.keyBindings) {
+            int key = binding.getKeyCode();
+            if (key > 0 && key < Recording.KEY_COUNT && binding.isKeyDown() && !isRecorderKey(key)) active[key] = true;
+        }
+        int[] keys = new int[Recording.KEY_COUNT];
+        int count = 0;
+        for (int key = 1; key < active.length; key++) if (active[key]) keys[count++] = key;
+        return Arrays.copyOf(keys, count);
+    }
+
+    /** While waiting for a screen to open nothing stays pressed, so the player does not keep walking. */
+    private void holdInputs() {
+        try { if (recording.hasKeyboard()) keyboard.release(); }
+        catch (IllegalStateException exception) { logger.error("Cannot release keyboard", exception); }
+        releaseBindings();
+    }
+
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public void onClientTick(TickEvent.ClientTickEvent event) {
         if (event.phase != TickEvent.Phase.END) return;
@@ -312,8 +417,9 @@ public final class RecorderController {
 
         if (mode == Mode.RECORDING && captured != null) {
             recording.frames.add(captured);
+            lastFrameGui = capturedGui;
             if (recording.frames.size() >= Recording.MAX_FRAMES) stop("Limite de 30 minutos atingido.");
-        } else if (mode == Mode.PLAYING) playback.advance();
+        } else if (mode == Mode.PLAYING && !waiting) playback.advance();
 
         boolean stopPressed = consume(stopKey), recordPressed = consume(recordKey), playPressed = consume(playKey);
         boolean loopPressed = consume(loopKey);
@@ -341,7 +447,7 @@ public final class RecorderController {
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public void onPlayerTick(TickEvent.PlayerTickEvent event) {
         if (event.phase != TickEvent.Phase.START || event.player != mc.thePlayer) return;
-        
+
         if (mode == Mode.RECORDING && sessionValid() && capturedKeyboard != null) {
             boolean[] held = new boolean[bindings.length];
             for (int i = 0; i < held.length; i++) held[i] = bindings[i].isKeyDown();
@@ -351,6 +457,8 @@ public final class RecorderController {
             captured.dropStack = GuiScreen.isCtrlKeyDown();
             captured.keysHeld = capturedKeyboard.held;
             captured.keyEvents = capturedKeyboard.events;
+            captured.bindingsHeld = capturedBindings;
+            captured.container = capturedContainer;
         } else if (mode == Mode.PLAYING && playingFrame != null) {
             mc.thePlayer.inventory.currentItem = playingFrame.slot;
             if (recording.hasKeyboard()) setView(playingFrame.view);
@@ -363,6 +471,19 @@ public final class RecorderController {
         int key = Keyboard.getEventKey() == 0 ? Keyboard.getEventCharacter() + 256 : Keyboard.getEventKey();
         if (mode == Mode.RECORDING && Keyboard.getEventKeyState()) capturePress(key);
         else if (mode == Mode.PLAYING && playingFrame != null && !recording.hasKeyboard()) applyPlaybackInputs();
+    }
+
+    /** Key bindings do not fire inside screens, so the recorder keys are forwarded from containers here. */
+    @SubscribeEvent
+    public void onContainerKey(GuiScreenEvent.KeyboardInputEvent.Pre event) {
+        if (mode == Mode.IDLE || !(event.gui instanceof GuiContainer)
+                || !Keyboard.getEventKeyState() || Keyboard.isRepeatEvent()) return;
+        int key = Keyboard.getEventKey() == 0 ? Keyboard.getEventCharacter() + 256 : Keyboard.getEventKey();
+        boolean saves = mode == Mode.RECORDING && key == recordKey.getKeyCode();
+        if (saves || key == stopKey.getKeyCode() || key == loopKey.getKeyCode()) {
+            KeyBinding.onTick(key);
+            event.setCanceled(true);
+        }
     }
 
     private boolean isRecorderKey(int key) {
@@ -433,24 +554,113 @@ public final class RecorderController {
     public void onRenderTick(TickEvent.RenderTickEvent event) {
         if (event.phase == TickEvent.Phase.START && mode != Mode.IDLE) mc.gameSettings.pauseOnLostFocus = false;
         if (event.phase != TickEvent.Phase.START || mode != Mode.PLAYING || playingFrame == null || mc.thePlayer == null) return;
-        int nextIndex = playback.previewIndex(loopEnabled);
-        Recording.Frame next = recording.frames.get(nextIndex);
+        Recording.Frame next = waiting ? playingFrame : recording.frames.get(playback.previewIndex(loopEnabled));
         float partial = MathHelper.clamp_float(event.renderTickTime, 0, 1);
         float yaw = playingFrame.yaw + MathHelper.wrapAngleTo180_float(next.yaw - playingFrame.yaw) * partial;
         float pitch = playingFrame.pitch + (next.pitch - playingFrame.pitch) * partial;
         setLook(yaw, pitch);
+
+        GuiContainer gui = openContainer();
+        if (mouseReplay && playingFrame.container != null && gui != null && gui == playedGui) {
+            // Glide the cursor between ticks; a frame that opens another screen starts from scratch.
+            Recording.ContainerState to = next.container != null && !next.container.opened
+                    ? next.container : playingFrame.container;
+            try { containers.moveCursor(gui, playingFrame.container, to, partial); }
+            catch (IllegalStateException exception) { logger.error("Cannot move replay cursor", exception); }
+        }
     }
 
     @SubscribeEvent
     public void onHud(RenderGameOverlayEvent.Text event) {
-        if (mode == Mode.IDLE) return;
-        int tick = mode == Mode.RECORDING ? recording.frames.size() : playback.frameIndex();
-        String status = mode == Mode.RECORDING ? "GRAVANDO" : "REPRODUZINDO";
-        String total = mode == Mode.PLAYING ? " / " + seconds(recording.frames.size()) + " s" : " s";
-        String loop = mode == Mode.PLAYING && loopEnabled ? "  LOOP #" + playback.cycleNumber() : "";
-        mc.fontRendererObj.drawStringWithShadow(status + "  " + seconds(tick) + total + loop
-                + "  [" + stopKeyName() + " parar | " + loopKeyName() + " loop]",
-                6, 6, mode == Mode.RECORDING ? 0xFF6666 : 0x66FF99);
+        // Container screens darken the HUD; the status is drawn over them in onDrawScreen instead.
+        if (mode == Mode.IDLE || openContainer() != null) return;
+        drawStatus();
+    }
+
+    @SubscribeEvent
+    public void onDrawScreen(GuiScreenEvent.DrawScreenEvent.Post event) {
+        if (mode == Mode.IDLE || !(event.gui instanceof GuiContainer)) return;
+        boolean lighting = GL11.glIsEnabled(GL11.GL_LIGHTING), blend = GL11.glIsEnabled(GL11.GL_BLEND);
+        GlStateManager.disableLighting();
+        GlStateManager.disableDepth();
+        GlStateManager.pushMatrix();
+        GlStateManager.translate(0, 0, 500);
+        try {
+            drawStatus();
+            if (mode == Mode.PLAYING && mouse.cursorActive()) {
+                boolean cull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
+                GlStateManager.disableCull();
+                ClickGuiRenderer.cursor(event.mouseX, event.mouseY);
+                if (cull) GlStateManager.enableCull();
+            }
+        } finally {
+            GlStateManager.popMatrix();
+            GlStateManager.enableDepth();
+            if (lighting) GlStateManager.enableLighting();
+            if (blend) GlStateManager.enableBlend(); else GlStateManager.disableBlend();
+        }
+    }
+
+    /** Status pill in the top-left corner: state, time, loop count, progress and the stop key. */
+    private void drawStatus() {
+        int scale = new ScaledResolution(mc).getScaleFactor();
+        if (hud == null || hud.scale() != scale) {
+            if (hud != null) hud.close();
+            hud = new ClickGuiRenderer(scale);
+        }
+        boolean alpha = GL11.glIsEnabled(GL11.GL_ALPHA_TEST), blend = GL11.glIsEnabled(GL11.GL_BLEND);
+        boolean cull = GL11.glIsEnabled(GL11.GL_CULL_FACE);
+        GlStateManager.disableCull();
+        try { drawPill(); }
+        finally {
+            if (cull) GlStateManager.enableCull();
+            if (alpha) GlStateManager.enableAlpha(); else GlStateManager.disableAlpha();
+            if (blend) GlStateManager.enableBlend(); else GlStateManager.disableBlend();
+            GlStateManager.enableTexture2D();
+            GlStateManager.color(1, 1, 1, 1);
+        }
+    }
+
+    private void drawPill() {
+        boolean recordingNow = mode == Mode.RECORDING;
+        int accent = recordingNow ? 0xFFFF4D5E : waiting ? 0xFFFFB547 : 0xFF34D399;
+        String label = recordingNow ? "REC" : waiting ? "AGUARDANDO MENU" : "PLAY";
+        String time = recordingNow ? clock(recording.frames.size())
+                : clock(playback.frameIndex()) + " / " + clock(recording.frames.size());
+        String loop = !recordingNow && loopEnabled ? "LOOP " + playback.cycleNumber() : null;
+        String hint = stopKeyName() + (recordingNow ? " salvar" : " parar");
+        float x = 6, y = 6, h = 17, cy = y + h / 2f;
+        float width = 9 + 8 + hud.bold.width(label) + 7 + hud.regular.width(time) + 9 + hud.small.width(hint) + 9;
+        if (loop != null) width += hud.small.width(loop) + 8 + 6;
+
+        ClickGuiRenderer.rounded(x, y, width, h, h / 2, 0xE6111318);
+        ClickGuiRenderer.outline(x, y, width, h, h / 2, 0xFF262A35);
+        float pulse = recordingNow ? 0.55f + 0.45f * (float) Math.sin(System.currentTimeMillis() / 300.0) : 1;
+        float cx = x + 9 + 3;
+        if (recordingNow || waiting) ClickGuiRenderer.circle(cx, cy, 3.2f, ClickGuiRenderer.alpha(accent, pulse));
+        else ClickGuiRenderer.playIcon(cx, cy, 7, accent);
+        float textX = x + 9 + 8 + 2;
+        hud.bold.draw(label, textX, cy - hud.bold.height() / 2, accent);
+        textX += hud.bold.width(label) + 7;
+        hud.regular.draw(time, textX, cy - hud.regular.height() / 2, 0xFFF1F3F7);
+        textX += hud.regular.width(time) + 9;
+        if (loop != null) {
+            float chipW = hud.small.width(loop) + 8;
+            ClickGuiRenderer.rounded(textX, cy - 5, chipW, 10, 4, 0x2634D399);
+            hud.small.centered(loop, textX + chipW / 2, cy - hud.small.height() / 2, 0xFF34D399);
+            textX += chipW + 6;
+        }
+        hud.small.draw(hint, textX, cy - hud.small.height() / 2, 0xFF6C7282);
+        if (!recordingNow) {
+            float progress = Math.min(1, playback.frameIndex() / (float) recording.frames.size());
+            ClickGuiRenderer.rounded(x + 10, y + h - 3.5f, (width - 20) * progress, 1.5f, 0.75f, ClickGuiRenderer.alpha(accent, 0.8f));
+        }
+    }
+
+    private static String clock(int ticks) {
+        double seconds = ticks / 20.0;
+        int minutes = (int) (seconds / 60);
+        return String.format(Locale.ROOT, "%d:%04.1f", minutes, seconds - minutes * 60);
     }
 
     private static String seconds(int ticks) { return String.format(Locale.ROOT, "%.1f", ticks / 20.0); }
