@@ -62,7 +62,6 @@ public final class RecorderController {
     private Mode mode = Mode.IDLE;
     private Recording latest, recording;
     private Recording.Frame captured, playingFrame;
-    private Object sessionWorld, sessionPlayer;
     // Recording: the container open when the tick started and the one of the last saved frame.
     private GuiContainer capturedGui, lastFrameGui;
     private int lastMouseButtons;
@@ -182,9 +181,7 @@ public final class RecorderController {
     }
 
     private boolean sessionValid() {
-        return inWorld() && (mc.currentScreen == null || openContainer() != null)
-                && sessionWorld == mc.theWorld && sessionPlayer == mc.thePlayer
-                && recording.dimension == mc.thePlayer.dimension;
+        return inWorld() && (mc.currentScreen == null || openContainer() != null);
     }
 
     private void startRecording(String requestedName) {
@@ -216,8 +213,6 @@ public final class RecorderController {
         recording.startX = mc.thePlayer.posX;
         recording.startY = mc.thePlayer.posY;
         recording.startZ = mc.thePlayer.posZ;
-        sessionWorld = mc.theWorld;
-        sessionPlayer = mc.thePlayer;
         lastFrameGui = null;
         allowBackgroundSession();
         mode = Mode.RECORDING;
@@ -249,8 +244,6 @@ public final class RecorderController {
         }
         if (latest.hasKeyboard()) KeyBinding.unPressAllKeys();
         recording = latest;
-        sessionWorld = mc.theWorld;
-        sessionPlayer = mc.thePlayer;
         playback = new PlaybackCursor(recording.frames.size());
         playingFrame = null;
         playedGui = null;
@@ -312,7 +305,6 @@ public final class RecorderController {
         capturedGui = lastFrameGui = playedGui = null;
         mouseReplay = waiting = false;
         waitedTicks = 0;
-        sessionWorld = sessionPlayer = null;
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)

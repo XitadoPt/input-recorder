@@ -37,7 +37,7 @@ A gravação e a reprodução continuam com telas de slots abertas: inventário 
 - teclas: números da hotbar sobre um slot, Q para largar, Shift, Ctrl, Esc ou E para fechar, texto na busca do criativo e na bigorna;
 - a posição e o movimento do mouse e a roda (rolagem do criativo).
 
-Qualquer outro menu (Esc no mundo, chat, opções, placas, livros) continua encerrando a sessão. F6, F8 e F9 funcionam dentro dessas telas.
+Mudar de dimensão não encerra a sessão. Qualquer outro menu (Esc no mundo, chat, opções, placas, livros) continua encerrando a sessão. F6, F8 e F9 funcionam dentro dessas telas.
 
 Teclas mantidas dentro do inventário não passam para fora dele, como no jogo: segurar Shift para mover itens não faz o personagem agachar depois de fechar o baú.
 
