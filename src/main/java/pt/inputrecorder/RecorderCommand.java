@@ -41,7 +41,7 @@ public final class RecorderCommand extends CommandBase {
             } else {
                 controller.message(controller.controlsHelp());
                 controller.message(getCommandUsage(sender));
-                controller.message("Grava o jogo a 20 ticks/s, mesmo sem foco. Baus, dispensers e inventario continuam a gravar; mudar de dimensao nao encerra a sessao. Outros menus ou sair do mundo encerram a sessao.");
+                controller.message("Grava o jogo a 20 ticks/s, mesmo sem foco. Chat, baus, dispensers e inventario continuam; texto e comandos do chat sao repetidos. A troca de mundo aguarda ate 30 s.");
             }
         } catch (IOException | IllegalArgumentException exception) { controller.message(exception.getMessage()); }
     }

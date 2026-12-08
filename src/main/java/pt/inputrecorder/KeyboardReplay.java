@@ -95,16 +95,16 @@ final class KeyboardReplay {
         }
     }
 
-    void play(Recording.Frame frame) {
+    void play(Recording.Frame frame, boolean allowEscape) {
         synchronized (lock) {
             Arrays.fill(held, false);
             for (int key : frame.keysHeld) if (!reserved.test(key)) held[key] = true;
             List<Recording.KeyEvent> replay = new ArrayList<Recording.KeyEvent>();
             for (Recording.KeyEvent event : frame.keyEvents) {
                 int code = event.bindingCode();
-                // Esc is only recorded inside containers, where it closes the screen instead of stopping.
-                boolean closesContainer = frame.container != null && code == Keyboard.KEY_ESCAPE;
-                if (!reserved.test(code) || closesContainer) replay.add(event);
+                // Esc closes a slot screen or chat instead of stopping playback.
+                boolean closesScreen = allowEscape && code == Keyboard.KEY_ESCAPE;
+                if (!reserved.test(code) || closesScreen) replay.add(event);
             }
             replaceEvents(replay);
             overlay(buffer(heldField));

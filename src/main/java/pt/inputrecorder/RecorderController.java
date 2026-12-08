@@ -9,6 +9,7 @@ import java.util.Date;
 import java.util.List;
 import java.util.Locale;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiChat;
 import net.minecraft.client.gui.GuiScreen;
 import net.minecraft.client.gui.ScaledResolution;
 import net.minecraft.client.gui.inventory.GuiContainer;
@@ -74,6 +75,7 @@ public final class RecorderController {
     private MouseHelper previousMouse, playbackMouse;
     private boolean previousSmoothCamera;
     private boolean previousPauseOnLostFocus;
+    private long lastValidSessionTime;
     private int previousView;
     private Runnable pending;
     private ClickGuiRenderer hud;
@@ -181,7 +183,16 @@ public final class RecorderController {
     }
 
     private boolean sessionValid() {
-        return inWorld() && (mc.currentScreen == null || openContainer() != null);
+        if (mc.theWorld == null || mc.thePlayer == null) {
+            return mode != Mode.IDLE && System.currentTimeMillis() - lastValidSessionTime < 30000L;
+        }
+        if (mc.thePlayer.isDead || mc.isGamePaused() || !isSupportedSessionScreen()) return false;
+        lastValidSessionTime = System.currentTimeMillis();
+        return true;
+    }
+
+    private boolean isSupportedSessionScreen() {
+        return mc.currentScreen == null || openContainer() != null || mc.currentScreen instanceof GuiChat;
     }
 
     private void startRecording(String requestedName) {
@@ -215,6 +226,7 @@ public final class RecorderController {
         recording.startZ = mc.thePlayer.posZ;
         lastFrameGui = null;
         allowBackgroundSession();
+        lastValidSessionTime = System.currentTimeMillis();
         mode = Mode.RECORDING;
         message("Gravando " + name + ". " + recordKeyName() + " ou " + stopKeyName() + " para salvar e parar.");
     }
@@ -258,6 +270,7 @@ public final class RecorderController {
         mc.gameSettings.smoothCamera = false;
         releaseBindings();
         allowBackgroundSession();
+        lastValidSessionTime = System.currentTimeMillis();
         mode = Mode.PLAYING;
         message("Reproduzindo " + recording.name + (loopEnabled ? " em loop" : "") + ". "
                 + stopKeyName() + " ou Esc para parar; " + loopKeyName() + " alterna loop.");
@@ -305,6 +318,7 @@ public final class RecorderController {
         capturedGui = lastFrameGui = playedGui = null;
         mouseReplay = waiting = false;
         waitedTicks = 0;
+        lastValidSessionTime = 0;
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
@@ -322,8 +336,10 @@ public final class RecorderController {
             if (mode == Mode.RECORDING) captureTick();
 
             if (mode == Mode.PLAYING) {
-                if (recording.hasKeyboard() && keyboard.hasControlPress(
-                        key -> key == Keyboard.KEY_ESCAPE || key == stopKey.getKeyCode())) {
+                final boolean escapeStopsPlayback = !(mc.currentScreen instanceof GuiContainer)
+                        && !(mc.currentScreen instanceof GuiChat);
+                if (recording.hasKeyboard() && keyboard.hasControlPress(key ->
+                        key == stopKey.getKeyCode() || (escapeStopsPlayback && key == Keyboard.KEY_ESCAPE))) {
                     stop("Parado.");
                     return;
                 }
@@ -343,7 +359,8 @@ public final class RecorderController {
                 playedGui = gui;
                 playingFrame = recording.frames.get(playback.frameIndex());
                 try {
-                    if (recording.hasKeyboard()) keyboard.play(playingFrame);
+                    if (recording.hasKeyboard()) keyboard.play(playingFrame,
+                            openContainer() != null || mc.currentScreen instanceof GuiChat);
                     if (mouseReplay && playingFrame.container != null) containers.play(gui, playingFrame.container);
                     else if (mouseReplay) mouse.idle();
                 } catch (IllegalStateException exception) {
@@ -368,9 +385,10 @@ public final class RecorderController {
         GuiContainer gui = openContainer();
         // Inside a container Esc closes the screen, so it is part of the recording.
         final boolean inContainer = gui != null;
+        final boolean inChat = mc.currentScreen instanceof GuiChat;
         try {
             capturedKeyboard = keyboard.capture(key -> isRecorderKey(key)
-                    && !(inContainer && key == Keyboard.KEY_ESCAPE));
+                    && !((inContainer || inChat) && key == Keyboard.KEY_ESCAPE));
             capturedBindings = activeBindings();
             MouseReplay.Snapshot pointer = mouse.capture();
             if (gui != null) capturedContainer = containers.capture(gui, pointer, lastMouseButtons, gui != lastFrameGui);
@@ -465,10 +483,10 @@ public final class RecorderController {
         else if (mode == Mode.PLAYING && playingFrame != null && !recording.hasKeyboard()) applyPlaybackInputs();
     }
 
-    /** Key bindings do not fire inside screens, so the recorder keys are forwarded from containers here. */
+    /** Key bindings do not fire inside screens, so forward recorder keys from containers and chat. */
     @SubscribeEvent
-    public void onContainerKey(GuiScreenEvent.KeyboardInputEvent.Pre event) {
-        if (mode == Mode.IDLE || !(event.gui instanceof GuiContainer)
+    public void onScreenKey(GuiScreenEvent.KeyboardInputEvent.Pre event) {
+        if (mode == Mode.IDLE || (!(event.gui instanceof GuiContainer) && !(event.gui instanceof GuiChat))
                 || !Keyboard.getEventKeyState() || Keyboard.isRepeatEvent()) return;
         int key = Keyboard.getEventKey() == 0 ? Keyboard.getEventCharacter() + 256 : Keyboard.getEventKey();
         boolean saves = mode == Mode.RECORDING && key == recordKey.getKeyCode();
